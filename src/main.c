@@ -20,6 +20,11 @@
 #include <stdio.h>
 #include <time.h>
 
+#ifndef KSTUFF_P3_RELAY
+#define KSTUFF_P3_RELAY 0
+#endif
+
+#if KSTUFF_P3_RELAY
 /* The kernel R/W primitive is not thread-safe; unserialized status reads raced the FPKG install's own copies and returned its bytes. */
 static int status_copyout(uint64_t kaddr, void* dst, size_t len)
 {
@@ -228,8 +233,11 @@ static int p3_drain_trace(const struct kstuff_fself_p3* p3, uint64_t* seen)
     return 1;
 }
 
+#endif
+
 int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d);
 
+#if KSTUFF_P3_RELAY
 /* 14.22 sleepq_add stores td_wchan at +0xf8 and td_wmesg at +0x100; sx/mtx spin loops read td_state at +0x400 (4 = running). [INFERENCE] same on 14.00. */
 enum { TD_WCHAN = 0xf8, TD_WMESG = 0x100, TD_STATE = 0x400 };
 
@@ -275,6 +283,7 @@ static int is_p2_poisoned_word(uint64_t word)
     return owner == KSTUFF_GP_PROBE_POISON || owner == KSTUFF_IDX_LOCK_POISON
         || owner == KSTUFF_IDX_LOCK_HELD;
 }
+#endif
 
 int patch_app_db(void);
 
@@ -373,6 +382,15 @@ int main(void)
             sleep(1);
     }
 
+#if !KSTUFF_P3_RELAY
+    /* Quiet high-stability mode: no 50Hz klog drainer or diagnostic kernel_copyout polling during gameplay.
+     * Keep a light 1Hz hooked getppid() heartbeat so UELF re-poisons "auth sm sx" after any rare handover. */
+    for(;;)
+    {
+        (void)getppid();
+        sleep(1);
+    }
+#else
     // 14.xx no-TF: UELF can't klog, so relay the lock-owner probe / P2 / P3 / klogk records from the shared area.
     uint64_t p2_seen[4] = {0};
     uint64_t idx_seen[5] = {0};
@@ -665,4 +683,5 @@ int main(void)
         P3_STAGE(P3_ST_SLEEP);
         usleep(p3_ms - p3_last_event_ms < P3_FAST_MS ? P3_FAST_POLL_US : P3_POLL_US);
     }
+#endif
 }
