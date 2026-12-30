@@ -1594,7 +1594,7 @@ static int coredump_task_layout_known(void) {
 
 /* FINISH zeroes the state, and a task still queued then would start a new coredump, so require the queue to stay empty first. */
 static int wait_coredump_task_idle(void) {
-    enum { IDLE_MS = 25, MAX_MS = 2000 };
+    enum { IDLE_MS = 10, MAX_MS = 2000 };
     struct timespec ts;
     uint64_t start_ms = 0;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)

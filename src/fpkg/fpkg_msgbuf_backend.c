@@ -289,16 +289,18 @@ static int alias_1423_upload_worker(
     return 0;
 }
 
-/* Start fast on attempt 1 (0x10000 = ~82 ms) and escalate through 0x20000 up
+/* Start fastest on attempt 1 (0x8000 = ~42 ms) and escalate through 0x10000 up
  * to KSTUFF_ALIAS_RACE_COPY_SIZE (default 0x171140) on retry under load. */
 static uint64_t alias_1423_race_copy_size(unsigned attempt) {
-    static const uint64_t sizes[3] = {
+    static const uint64_t sizes[4] = {
+        0x8000ULL,
         0x10000ULL,
         0x20000ULL,
         KSTUFF_ALIAS_RACE_COPY_SIZE,
     };
     const uint64_t size = attempt <= 1U ? sizes[0]
-                        : attempt == 2U ? sizes[1] : sizes[2];
+                        : attempt == 2U ? sizes[1]
+                        : attempt == 3U ? sizes[2] : sizes[3];
     return size > KSTUFF_ALIAS_RACE_COPY_SIZE
          ? KSTUFF_ALIAS_RACE_COPY_SIZE : size;
 }
@@ -325,7 +327,7 @@ static int alias_1423_install_aliases(void) {
     uint64_t merged_exec = 0, merged_disp = 0;
     int exec_ok = 0, disp_ok = 0;
     for (unsigned attempt = 1;
-         attempt <= 3 && !(exec_ok && disp_ok); attempt++) {
+         attempt <= 4 && !(exec_ok && disp_ok); attempt++) {
         const uint64_t copy_len = alias_1423_race_copy_size(attempt);
         if (!exec_ok &&
             a53_transport_alias_race_1423_ex(ALIAS_1423_T_EXEC,
@@ -377,7 +379,7 @@ static int alias_1423_install_aliases(void) {
 static int alias_1423_install_gate(int mapped, int (*has_time)(uint32_t ms)) {
     uint32_t gate[6] = {0};
     int stock = 0;
-    for (unsigned attempt = 1; attempt <= 3; attempt++) {
+    for (unsigned attempt = 1; attempt <= 4; attempt++) {
         /* The gate is stock here, also after a lost race. */
         if (mapped && out_of_time(has_time, ALIAS_1423_RACE_BUDGET_MS))
             return FPKG_PATCH_FAILURE;
