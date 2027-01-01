@@ -283,6 +283,7 @@ static int is_p2_poisoned_word(uint64_t word)
     return owner == KSTUFF_GP_PROBE_POISON || owner == KSTUFF_IDX_LOCK_POISON
         || owner == KSTUFF_IDX_LOCK_HELD;
 }
+
 #endif
 
 int patch_app_db(void);
@@ -290,6 +291,28 @@ int patch_app_db(void);
 
 int sceKernelSetProcessName(const char *name);
 
+static void* license_repair_thread(void* arg)
+{
+    int wait_for_install = (int)(intptr_t)arg;
+    /* Run after the first FPKG install resolves so license file I/O does not overlap the A53 patch
+       install (auth-id swap, A53 IPC). Generous bound: installs can take ~50 s, and we proceed anyway
+       if the console never reaches a resolved install. A later slow repair can still overlap a wake
+       reinstall, which is benign (the pre-gate build overlapped every install and ran for weeks). */
+    if(wait_for_install)
+        fpkg_manager_wait_initial_install(150000);
+    if(fpkg_manager_shutting_down())
+    {
+        klog_printf("kstuff-ng: license: shutdown in progress; skipping repair\n");
+        return 0;
+    }
+    unsigned licenses = fpkg_license_repair();
+    klog_printf("kstuff-ng: license: %u added\n", licenses);
+    load_stamp("license repair");
+    if(licenses)
+        notify("Restored %u missing FPKG license%s. Locked DLC should work now.",
+               licenses, licenses == 1 ? "" : "s");
+    return 0;
+}
 int main(void)
 {
     sceKernelSetProcessName("kstuff.elf");
@@ -337,6 +360,11 @@ int main(void)
         return 1;
     }
 
+    klog_printf("kstuff-ng: main tid=%lu\n", (unsigned long)pthread_self());
+    klog_printf("kstuff-ng: starting shellui patch watcher\n");
+    int shellui_rv = start_shellui_patch_thread(fpkg_supported);
+    klog_printf("kstuff-ng: start_shellui_patch_thread -> %d\n", shellui_rv);
+
     if(args->payloadout && *args->payloadout == 0)
     {
         klog_printf("kstuff-ng: patching app db\n");
@@ -345,22 +373,6 @@ int main(void)
         klog_printf("kstuff-ng: patch_app_db -> %d\n", db_rv);
     }
 
-    if(fpkg_supported)
-    {
-        unsigned licenses = fpkg_license_repair();
-        klog_printf("kstuff-ng: license: %u added\n", licenses);
-        load_stamp("license repair");
-        if(licenses)
-            notify("Restored %u missing FPKG license%s. Locked DLC should work now.",
-                   licenses, licenses == 1 ? "" : "s");
-    }
-
-    klog_printf("kstuff-ng: main tid=%lu\n", (unsigned long)pthread_self());
-    klog_printf("kstuff-ng: starting shellui patch watcher\n");
-    int shellui_rv = start_shellui_patch_thread(fpkg_supported);
-    klog_printf("kstuff-ng: start_shellui_patch_thread -> %d\n", shellui_rv);
-
-    load_stamp("load complete");
     int fpkg_monitor_rv = 0;
     if(fpkg_supported)
     {
@@ -369,10 +381,31 @@ int main(void)
         klog_printf("kstuff-ng: fpkg_manager_start_power_monitor -> %d\n", fpkg_monitor_rv);
     }
 
-    if(fpkg_monitor_rv)
+    load_stamp("load complete");
+    /* Off the main thread so spun-down USB drives or large DLC sets cannot delay init. */
+    if(fpkg_supported)
+    {
+        pthread_t license_td;
+        int license_rc = pthread_create(&license_td, 0, license_repair_thread,
+                                        (void*)(intptr_t)(fpkg_monitor_rv >= 0));
+        if(!license_rc)
+            pthread_detach(license_td);
+        else
+            /* Running the repair inline would block main() on the initial-install wait (up to 150 s),
+               stalling the 14.xx P3 log relay and the getppid handover. The repair is idempotent and
+               re-runs each load, so skip it this load instead of blocking. */
+            klog_printf("kstuff-ng: license repair thread failed (%d); skipping repair this load\n", license_rc);
+    }
+
+    if(fpkg_monitor_rv > 0)
     {
         klog_printf("kstuff-ng: running FPKG power monitor on main thread\n");
         fpkg_manager_run_power_monitor();
+    }
+    else if(fpkg_monitor_rv < 0)
+    {
+        klog_printf("kstuff-ng: FPKG power monitor failed to initialize (%d); keeping resident core alive\n",
+                    fpkg_monitor_rv);
     }
 
     /* The SDK unloads payload code when main returns. Both workers live here. */
@@ -397,7 +430,7 @@ int main(void)
     struct kstuff_fpkg_p2_clear_stats clear_seen = {0};
     uint64_t life_seen[5] = {0};
     uint64_t lock_seen[7] = {0};
-    uint64_t cleanup_seen[3] = {0};
+    uint64_t cleanup_seen[4] = {0};
     struct p2_scope_seen scope_seen[SHARED_FPKG_SCOPE_SLOTS] = {0};
     const uint64_t kdata_base = args->kdata_base_addr;
     uint64_t p3_lock_seen[10] = {0};

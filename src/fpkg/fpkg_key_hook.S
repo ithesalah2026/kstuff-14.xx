@@ -56,10 +56,10 @@ mark:
 queue:
     ldr w16, [sp, #8]
     tbz w16, #MARK_BIT, .Ldecrypt
-    stp x2, x3, [sp, #-0x30]!
+    stp x2, x3, [sp, #-0x40]!
     stp x4, x5, [sp, #0x10]
     stp x6, x30, [sp, #0x20]
-    mov x15, x0
+    str x0, [sp, #0x30]
     /* mark compared this address a moment ago, in the same call. */
     ldr x2, STOCK(FPKG_KEYTAB_A53_BASE_VA)
     ubfiz x16, x16, #5, #6            /* Even index offset: 64 bytes an entry. */
@@ -74,7 +74,7 @@ queue:
     mov w6, #COPY_ENGINE
     bl STOCK(QUEUE_COPY)
     lsr w3, w0, #5                    /* Ring index of the copy. */
-    mov x0, x15
+    ldr x0, [sp, #0x30]
     /* The read's own tag, so the error scan never drops another read's copy. */
     ldp x1, x4, [sp]
     mov w2, wzr
@@ -84,7 +84,7 @@ queue:
     strh w8, [x0, #0x12]
     ldp x4, x5, [sp, #0x10]
     ldp x6, x30, [sp, #0x20]
-    ldp x2, x3, [sp], #0x30
+    ldp x2, x3, [sp], #0x40
     /* The engine takes keys from 0x2000 + index * 32, slots from slot * 32. */
     mov w16, #(FPKG_KEYTAB_ENGINE_SLOT - 0x100)
     str w16, [sp, #8]

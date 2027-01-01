@@ -45,13 +45,22 @@ void load_stamp(const char* phase)
 #endif
     static uint64_t first_ms, last_ms;
     struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
+    if(clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+        return;
     uint64_t ms = (uint64_t)now.tv_sec * 1000 + (uint64_t)now.tv_nsec / 1000000;
-    if(!first_ms)
-        first_ms = last_ms = ms;
+    uint64_t first = __atomic_load_n(&first_ms, __ATOMIC_RELAXED);
+    if(!first && __atomic_compare_exchange_n(&first_ms, &first, ms, 0,
+                                             __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+        first = ms;
+    uint64_t prev = __atomic_load_n(&last_ms, __ATOMIC_RELAXED);
+    while(ms > prev && !__atomic_compare_exchange_n(&last_ms, &prev, ms, 1,
+                                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+    {
+    }
+    uint64_t total = ms >= first ? ms - first : 0;
+    uint64_t delta = (prev && ms >= prev) ? ms - prev : 0;
     LOAD_LOG("kstuff-ng: LOAD t=%lums (+%lums) %s\n",
-             (unsigned long)(ms - first_ms), (unsigned long)(ms - last_ms), phase);
-    last_ms = ms;
+             (unsigned long)total, (unsigned long)delta, phase);
 }
 
 extern uint64_t kdata_base;
@@ -1972,9 +1981,10 @@ if (fwver < 0x1400) {
     }
     LOAD_LOG("kstuff-ng: DIAG H8 kelf/uelf built for all cpus; installing IDT/TSS hooks\n"); diag_settle(120000);
     load_stamp("per-cpu images built");
-    if(no_tf)
     {
-        // Sysent copies, the ShellCore sysentvec and later fpkg state are all allocated after the hooks go in; make sure one block holds them.
+        // Sysent copies and the ShellCore sysentvec are allocated after IDT/TSS
+        // handover (which overwrites r0gdb's IST3/IST4 gates on all firmwares);
+        // ensure one pool block already has headroom and freeze further growth.
         int room = 0;
         for(int i = 0; i < KMALLOC_SLOTS; i += 2)
             if(mem_blocks[i + 1] - mem_blocks[i] >= KMALLOC_CHUNK_SIZE / 2)
@@ -2494,7 +2504,7 @@ if (fwver < 0x1400) {
 #endif
     }
     r0gdb_restore_affinity();
-    notify("Welcome To Kstuff NG 1.06.3 (Perf 14.23 by ithesalah)\nPlayStation 5 FW: %x.%02x (%s)\nOriginal by EchoStretch, Drakmor, Pharaoh2k, Mart, ArkSama and Fuuko",
+    notify("Welcome To Kstuff NG 1.06.4.1 (Perf 14.23 by ithesalah)\nPlayStation 5 FW: %x.%02x (%s)\nOriginal by EchoStretch, Drakmor, Pharaoh2k, Mart, ArkSama and Fuuko",
            (unsigned int)(fwver >> 8), (unsigned int)(fwver & 0xFF), console_type);
     return 0;
 }

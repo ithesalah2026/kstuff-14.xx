@@ -16,6 +16,9 @@
 #include "npdrm.h"
 #include "shared_area.h"
 #include "fpkg_resume_worker.h"
+#ifndef FREEBSD
+#include "klogk.h"
+#endif
 
 int have_error_code;
 int intno;
@@ -393,7 +396,7 @@ static inline int handle_generic_decrypt_trap(uint64_t* regs)
     log_msg("uelf: unhandled debug trap\n");
     log_word(regs[RIP]);
     log_word(16);
-    RETURN_GENERIC_DECRYPT(1);
+    RETURN_GENERIC_DECRYPT(0);
 }
 
 #ifndef FREEBSD
@@ -411,19 +414,29 @@ static int try_handle_gp_probe(uint64_t* regs)
 {
     if(try_handle_fself_p3_gp(regs))
         return 1;
-    int reg = -1;
+    /* Track each poison class separately so a stale sx poison in a higher-indexed register cannot
+       shadow an active cleanup or ppfs_gc fault. Within each class, the highest-index match still
+       wins. */
+    int cleanup_reg = -1, gc_reg = -1, idx_reg = -1, sbl_reg = -1;
     for(int i = 0; i <= R15; i++)
-        if(regs[i] == KSTUFF_GP_PROBE_POISON
-        || regs[i] == KSTUFF_IDX_LOCK_POISON || regs[i] == KSTUFF_IDX_LOCK_HELD
-        || regs[i] == KSTUFF_CLEANUP_MTX_POISON
-        || regs[i] == KSTUFF_GC_LOCK_POISON)
-            reg = i;
-    if(reg >= 0 && regs[reg] == KSTUFF_CLEANUP_MTX_POISON)
-        return fpkg_p2_handle_cleanup_gp(regs, reg);
-    if(reg >= 0 && regs[reg] == KSTUFF_GC_LOCK_POISON)
-        return fpkg_p2_handle_gc_gp(regs, reg);
-    if(reg >= 0 && regs[reg] != KSTUFF_GP_PROBE_POISON)
-        return fpkg_p2_handle_idx_lock_gp(regs, reg);
+    {
+        const uint64_t v = regs[i];
+        if(kstuff_is_cleanup_mtx_poison(v))
+            cleanup_reg = i;
+        else if(v == KSTUFF_GC_LOCK_POISON)
+            gc_reg = i;
+        else if(v == KSTUFF_IDX_LOCK_POISON || v == KSTUFF_IDX_LOCK_HELD)
+            idx_reg = i;
+        else if(v == KSTUFF_GP_PROBE_POISON)
+            sbl_reg = i;
+    }
+    if(cleanup_reg >= 0)
+        return fpkg_p2_handle_cleanup_gp(regs, cleanup_reg);
+    if(gc_reg >= 0)
+        return fpkg_p2_handle_gc_gp(regs, gc_reg);
+    if(idx_reg >= 0)
+        return fpkg_p2_handle_idx_lock_gp(regs, idx_reg);
+    const int reg = sbl_reg;
     if(reg < 0 || !shared_area.gp_probe.lock)
         return 0;
     uint64_t phys, limit;
@@ -511,6 +524,7 @@ void handle(uint64_t* regs)
     METRIC_INC(handle_entries);
     const int initial_from_user = !!(regs[CS] & 3);
     const int initial_from_copyio = !!(regs[EFLAGS] & 0x40000);
+    const uint64_t initial_eflags = regs[EFLAGS];
     const uint64_t rip = regs[RIP];
     if(initial_from_user)
         METRIC_INC(handle_from_userspace_entries);
@@ -531,10 +545,21 @@ void handle(uint64_t* regs)
     && __builtin_expect(intno != 3, 1))
     {
 #ifndef FREEBSD
-        handle_kernel_trap_fast(regs, rip);
+        const int handled = handle_kernel_trap_fast(regs, rip);
 #else
-        handle_generic_decrypt_trap(regs);
+        const int handled = handle_generic_decrypt_trap(regs);
 #endif
+        if(__builtin_expect(!handled && intno == 13, 0))
+        {
+            // RF does not suppress #GP on x86-64: returning with RF=1 would retry
+            // the same faulting instruction forever instead of panicking cleanly.
+#ifndef FREEBSD
+            KLOGK(KLOGK_URGENT, "unhandled kernel #GP rip=%lx errc=%lx rsp=%lx",
+                  rip, regs[ERRC], regs[RSP]);
+#endif
+            regs[EFLAGS] = initial_eflags;
+            goto from_userspace;
+        }
         RETURN_HANDLE();
     }
     else if(!initial_from_user && !initial_from_copyio

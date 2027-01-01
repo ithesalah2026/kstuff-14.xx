@@ -94,9 +94,21 @@ struct kstuff_klogk
 };
 #endif
 
+/* Concurrent in-flight cleanup_a53io_pkg_keys handshakes (each owns one slot-tagged mtx poison). */
+enum { SHARED_FPKG_CLEANUP_SLOTS = 8 };
+
+struct kstuff_fpkg_cleanup_slot
+{
+    /* 0 free, 1 claimed, else (gen << 51) | pa (8-byte aligned physical offset). */
+    uint64_t word_pa;
+    uint64_t ctx;
+    uint64_t td;
+    /* Monotonic per-slot generation surviving release; prevents stale-fault ABA on slot reuse. */
+    uint64_t gen;
+};
+
 /* Image types have three "ppfs_gc" sx objects between them. */
 enum { SHARED_FPKG_GC_LOCKS = 3 };
-
 /* Non-canonical owner planted in a free sx lock word: the next acquirer's owner-state read faults with #GP. Tag differs from the 0xdeb7 crypt poison. */
 #define KSTUFF_GP_PROBE_POISON 0xdeb6c0ffee000000ull
 
@@ -149,10 +161,8 @@ struct kstuff_gp_probe
     uint64_t heals;
     /* TSC of the last poison restore per lock (SblPfs, kms, then one per "ppfs_gc"); re-poisoning waits briefly so the faulting spinner can take the free word. */
     uint64_t restore_tsc[2 + SHARED_FPKG_GC_LOCKS];
-    /* cleanup_a53io_pkg_keys handshake: DMEM offset of the poisoned a53io ctx mutex word (0 when none), its ctx and the unmounting thread. */
-    uint64_t cleanup_word_pa;
-    uint64_t cleanup_ctx;
-    uint64_t cleanup_td;
+    /* cleanup_a53io_pkg_keys handshakes: per-slot DMEM offset of the poisoned a53io ctx mutex word (0 free, 1 claimed, >=8 live), its ctx and the unmounting thread. */
+    struct kstuff_fpkg_cleanup_slot cleanup_slots[SHARED_FPKG_CLEANUP_SLOTS];
     uint64_t cleanup_planted;
     uint64_t cleanup_emulated;
     uint64_t cleanup_last_failure;
@@ -172,10 +182,44 @@ struct kstuff_gp_probe
 #define KSTUFF_FPKG_P2_IDX_TAG 0xdeb3c0ffee000000ull
 /* Owner value while UELF itself holds "kms" to edit the bitmap; acquirers keep faulting until it is released, so it is never restored by the #GP handler. */
 #define KSTUFF_IDX_LOCK_HELD 0xdeb2c0ffee000000ull
-/* Owner planted in the a53io ctx mutex at ClearKey time; cleanup_a53io_pkg_keys faults on it right after its failing index puts. */
+/* Owner planted in the a53io ctx mutex at ClearKey time; bits 8..10 encode the cleanup_slots index and bits 11..23 encode the slot generation while keeping mtx flag bits 0..3 (and 4..7) clear. */
 #define KSTUFF_CLEANUP_MTX_POISON 0xdeb1c0ffee000000ull
+#define KSTUFF_CLEANUP_MTX_POISON_SLOT_SHIFT 8
+#define KSTUFF_CLEANUP_MTX_POISON_SLOT_MASK (0x7ull << KSTUFF_CLEANUP_MTX_POISON_SLOT_SHIFT)
+#define KSTUFF_CLEANUP_MTX_POISON_GEN_SHIFT 11
+#define KSTUFF_CLEANUP_MTX_POISON_GEN_BITS 13
+#define KSTUFF_CLEANUP_MTX_POISON_GEN_COUNT_MASK ((1ull << KSTUFF_CLEANUP_MTX_POISON_GEN_BITS) - 1)
+#define KSTUFF_CLEANUP_MTX_POISON_GEN_MASK (KSTUFF_CLEANUP_MTX_POISON_GEN_COUNT_MASK << KSTUFF_CLEANUP_MTX_POISON_GEN_SHIFT)
+#define KSTUFF_CLEANUP_MTX_POISON_VAR_MASK (KSTUFF_CLEANUP_MTX_POISON_SLOT_MASK | KSTUFF_CLEANUP_MTX_POISON_GEN_MASK)
+
+static inline uint64_t kstuff_cleanup_mtx_poison(int slot, uint64_t gen)
+{
+    return KSTUFF_CLEANUP_MTX_POISON
+         | (((uint64_t)slot << KSTUFF_CLEANUP_MTX_POISON_SLOT_SHIFT)
+            & KSTUFF_CLEANUP_MTX_POISON_SLOT_MASK)
+         | ((gen << KSTUFF_CLEANUP_MTX_POISON_GEN_SHIFT)
+            & KSTUFF_CLEANUP_MTX_POISON_GEN_MASK);
+}
+
+static inline int kstuff_is_cleanup_mtx_poison(uint64_t value)
+{
+    return (value & ~KSTUFF_CLEANUP_MTX_POISON_VAR_MASK) == KSTUFF_CLEANUP_MTX_POISON;
+}
+
+static inline int kstuff_cleanup_mtx_poison_slot(uint64_t value)
+{
+    return (int)((value & KSTUFF_CLEANUP_MTX_POISON_SLOT_MASK)
+                 >> KSTUFF_CLEANUP_MTX_POISON_SLOT_SHIFT);
+}
+
+static inline uint64_t kstuff_cleanup_mtx_poison_gen(uint64_t value)
+{
+    return (value & KSTUFF_CLEANUP_MTX_POISON_GEN_MASK)
+           >> KSTUFF_CLEANUP_MTX_POISON_GEN_SHIFT;
+}
+
 /* Owner planted in a mounted encrypted package's "ppfs_gc" sx for the rest of its nmount. Only ctx creation and cleanup_a53io_pkg_keys take it, so it shows a failed mount reaching cleanup. */
-#define KSTUFF_GC_LOCK_POISON 0xdeadc0ffee000000ull
+#define KSTUFF_GC_LOCK_POISON 0xdeabc0ffee000000ull
 
 /* An encrypted FPKG and its key table entry; the slot number is the entry number. */
 struct kstuff_fpkg_keyed_slot
@@ -257,6 +301,56 @@ struct kstuff_aslr_notf
 #define KSTUFF_FSELF_P3_HELD 0xdeafc0ffee000000ull
 /* Planted as a parked contender's sx_xlock owner value ([rbp-0x50] and r15): taking the shadow sx then faults at td_locks++, and writes this owner. */
 #define KSTUFF_FSELF_P3_WOKEN 0xdeaec0ffee000000ull
+
+/* Guard against silent upper-prefix collisions and canonical-range drift across UELF poison/return tags (including 0xdeb7 crypt/sysent poison). */
+#define KSTUFF_TAG_IN_BAND(t) \
+    ((((t) >> 47) != 0) && (((t) >> 47) != 0x1ffffu) && (((t) >> 54) == 0x37au))
+#define KSTUFF_TAG_BIT(t) (1ull << (((t) >> 48) & 0x3fu))
+_Static_assert(
+    KSTUFF_TAG_IN_BAND(0xdeb7ull << 48)
+    && KSTUFF_TAG_IN_BAND(KSTUFF_GP_PROBE_POISON)
+    && KSTUFF_TAG_IN_BAND(KSTUFF_FPKG_P2_TAG)
+    && KSTUFF_TAG_IN_BAND(KSTUFF_IDX_LOCK_POISON)
+    && KSTUFF_TAG_IN_BAND(KSTUFF_FPKG_P2_IDX_TAG)
+    && KSTUFF_TAG_IN_BAND(KSTUFF_IDX_LOCK_HELD)
+    && KSTUFF_TAG_IN_BAND(KSTUFF_CLEANUP_MTX_POISON)
+    && KSTUFF_TAG_IN_BAND(KSTUFF_FSELF_P3_FREE)
+    && KSTUFF_TAG_IN_BAND(KSTUFF_FSELF_P3_HELD)
+    && KSTUFF_TAG_IN_BAND(KSTUFF_FSELF_P3_WOKEN)
+    && KSTUFF_TAG_IN_BAND(KSTUFF_ASLR_LOCK_POISON)
+    && KSTUFF_TAG_IN_BAND(KSTUFF_ASLR_RET_TAG)
+    && KSTUFF_TAG_IN_BAND(KSTUFF_GC_LOCK_POISON),
+    "all UELF poison and return tags must be non-canonical and inside 0xde80..0xdebf");
+_Static_assert(
+    (KSTUFF_TAG_BIT(0xdeb7ull << 48)
+     + KSTUFF_TAG_BIT(KSTUFF_GP_PROBE_POISON)
+     + KSTUFF_TAG_BIT(KSTUFF_FPKG_P2_TAG)
+     + KSTUFF_TAG_BIT(KSTUFF_IDX_LOCK_POISON)
+     + KSTUFF_TAG_BIT(KSTUFF_FPKG_P2_IDX_TAG)
+     + KSTUFF_TAG_BIT(KSTUFF_IDX_LOCK_HELD)
+     + KSTUFF_TAG_BIT(KSTUFF_CLEANUP_MTX_POISON)
+     + KSTUFF_TAG_BIT(KSTUFF_FSELF_P3_FREE)
+     + KSTUFF_TAG_BIT(KSTUFF_FSELF_P3_HELD)
+     + KSTUFF_TAG_BIT(KSTUFF_FSELF_P3_WOKEN)
+     + KSTUFF_TAG_BIT(KSTUFF_ASLR_LOCK_POISON)
+     + KSTUFF_TAG_BIT(KSTUFF_ASLR_RET_TAG)
+     + KSTUFF_TAG_BIT(KSTUFF_GC_LOCK_POISON))
+    == (KSTUFF_TAG_BIT(0xdeb7ull << 48)
+     | KSTUFF_TAG_BIT(KSTUFF_GP_PROBE_POISON)
+     | KSTUFF_TAG_BIT(KSTUFF_FPKG_P2_TAG)
+     | KSTUFF_TAG_BIT(KSTUFF_IDX_LOCK_POISON)
+     | KSTUFF_TAG_BIT(KSTUFF_FPKG_P2_IDX_TAG)
+     | KSTUFF_TAG_BIT(KSTUFF_IDX_LOCK_HELD)
+     | KSTUFF_TAG_BIT(KSTUFF_CLEANUP_MTX_POISON)
+     | KSTUFF_TAG_BIT(KSTUFF_FSELF_P3_FREE)
+     | KSTUFF_TAG_BIT(KSTUFF_FSELF_P3_HELD)
+     | KSTUFF_TAG_BIT(KSTUFF_FSELF_P3_WOKEN)
+     | KSTUFF_TAG_BIT(KSTUFF_ASLR_LOCK_POISON)
+     | KSTUFF_TAG_BIT(KSTUFF_ASLR_RET_TAG)
+     | KSTUFF_TAG_BIT(KSTUFF_GC_LOCK_POISON)),
+    "all UELF non-canonical poison and return tags must be unique");
+#undef KSTUFF_TAG_BIT
+#undef KSTUFF_TAG_IN_BAND
 
 enum { SHARED_FSELF_P3_CTX_SLOTS = 64 };
 

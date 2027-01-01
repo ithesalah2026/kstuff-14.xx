@@ -221,21 +221,52 @@ static int write_file(const char* path, const struct buffer* content)
     {
         ssize_t put = write(fd, content->data + done, content->size - done);
         if(put <= 0)
+        {
+            if(put == 0)
+                errno = EIO;
             break;
+        }
         done += (size_t)put;
     }
     int failed = done != content->size || fchmod(fd, 0770) || fsync(fd);
-    failed |= close(fd);
+    int saved_errno = failed ? errno : 0;
+    if(close(fd) != 0)
+    {
+        if(!failed)
+            saved_errno = errno;
+        failed = 1;
+    }
     if(failed || rename(tmp, path))
     {
+        if(!failed)
+            saved_errno = errno;
         unlink(tmp);
+        errno = saved_errno;
         return -1;
     }
+    /* The store must be durable before the index names it: a real dir-sync error fails the write so
+       the caller does not write an index pointing at a store that may not survive a cut. A filesystem
+       that does not support directory fsync (EINVAL/ENOTSUP) is not such a failure: the rename landed. */
     fd = open(LICENSE_DIR, O_RDONLY | O_DIRECTORY);
-    if(fd >= 0)
+    if(fd < 0)
+        return -1;
+    int dir_failed = 0;
+    int dir_errno = 0;
+    if(fsync(fd) != 0 && errno != EINVAL && errno != ENOTSUP && errno != EOPNOTSUPP)
     {
-        fsync(fd);
-        close(fd);
+        dir_failed = 1;
+        dir_errno = errno;
+    }
+    if(close(fd) != 0)
+    {
+        if(!dir_failed)
+            dir_errno = errno;
+        dir_failed = 1;
+    }
+    if(dir_failed)
+    {
+        errno = dir_errno;
+        return -1;
     }
     return 0;
 }
@@ -276,16 +307,19 @@ static int store_valid(const struct buffer* store, const char* content_id)
         && !memcmp(store->data + SERVICE_FIELD_STORE, content_id, SERVICE_SIZE);
 }
 
-static void index_append(struct buffer* index, const char* label, uint64_t offset)
+static int index_append(struct buffer* index, const char* label, uint64_t offset)
 {
     const uint64_t fields[4] = {offset, RIF_SIZE, 1, 0};
     uint32_t count;
+    memcpy(&count, index->data + 4, sizeof(count));
+    if(count >= INDEX_MAX_ENTRIES)
+        return 0;
     memcpy(index->data + index->size, label, LABEL_SIZE);
     memcpy(index->data + index->size + LABEL_SIZE, fields, sizeof(fields));
     index->size += INDEX_ENTRY_SIZE;
-    memcpy(&count, index->data + 4, sizeof(count));
     count++;
     memcpy(index->data + 4, &count, sizeof(count));
+    return 1;
 }
 
 /* Returns 1 if the package's license was added, 0 if there is nothing to do. */
@@ -332,7 +366,12 @@ static int repair_package(const char* path)
         goto out;
     }
 
-    index_append(&index, label, store.size);
+    if(!index_append(&index, label, store.size))
+    {
+        klog_printf("kstuff-ng: license: %s has a full license index; left alone\n",
+                    pkg.content_id);
+        goto out;
+    }
     memcpy(store.data + store.size, rif, RIF_SIZE);
     store.size += RIF_SIZE;
     /* The index goes last, so it never names a license that is not there. */
@@ -358,7 +397,9 @@ static unsigned repair_tree(const char* dir, const char* file, unsigned depth)
     unsigned added = 0;
     if(!depth)
     {
-        snprintf(path, sizeof(path), "%s/%s", dir, file);
+        const int n = snprintf(path, sizeof(path), "%s/%s", dir, file);
+        if(n < 0 || n >= (int)sizeof(path))
+            return 0;
         return (unsigned)repair_package(path);
     }
     DIR* handle = opendir(dir);
@@ -368,8 +409,9 @@ static unsigned repair_tree(const char* dir, const char* file, unsigned depth)
     {
         if(entry->d_name[0] == '.')
             continue;
-        snprintf(path, sizeof(path), "%s/%s", dir, entry->d_name);
-        added += repair_tree(path, file, depth - 1);
+        const int n = snprintf(path, sizeof(path), "%s/%s", dir, entry->d_name);
+        if(n >= 0 && n < (int)sizeof(path))
+            added += repair_tree(path, file, depth - 1);
     }
     closedir(handle);
     return added;

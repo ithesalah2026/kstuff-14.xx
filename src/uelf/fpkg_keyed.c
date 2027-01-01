@@ -281,11 +281,18 @@ int fpkg_keyed_set_ready(int keyed)
 
 static void retire(struct kstuff_fpkg_keyed_slot* slot, uint64_t from)
 {
-    // setup's own error path put the index, and nothing shows whether stock freed it: better lose the pair until reboot.
+    // setup's own error path put the index, and nothing shows whether stock freed it: better lose
+    // the pair until reboot. Published before RETIRED so a reaper on another cpu cannot observe the
+    // retired slot with keep_pair still clear and hand the pair back to the allocator.
     if(from == FPKG_KEYED_INDEXING)
         slot->keep_pair = 1;
     if(!fpkg_keyed_advance(slot, from, FPKG_KEYED_RETIRED))
+    {
+        // Refused retire does not pin the pair.
+        if(from == FPKG_KEYED_INDEXING)
+            slot->keep_pair = 0;
         return;
+    }
     if(from == FPKG_KEYED_VERIFIED || from == FPKG_KEYED_INDEXING)
     {
         /*
